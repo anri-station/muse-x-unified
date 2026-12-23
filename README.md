@@ -26,6 +26,53 @@ best at it, and falls through to the next route when one dies** — and it
 always tells you which route actually produced the result
 (`[xu] route=...` on stderr).
 
+## What each route actually does
+
+The essential difference is **who fetches the data, and with whose
+identity**:
+
+- **Grok `x_search`** — an AI agent on xAI's side searches X with an
+  internal tool, reads the posts itself, and returns a summary. You get
+  an interpretation, not the raw result: best context understanding,
+  no exact-text guarantee, slightly different every run. The quota burn
+  is the LLM turns happening behind it.
+- **RapidAPI (Twitter API45)** — a third-party vendor hits X's internal
+  API with its own account pool and proxies, and resells the result as
+  structured JSON. You are renting the vendor's identity: exact "Latest"
+  lists, but a monthly quota (their cost control) and total dependence
+  on the vendor staying alive.
+- **FxEmbed / fxtwitter** — a public embed service (built so X posts
+  render nicely in Discord etc.) fetches the post server-side and
+  returns JSON. You have no identity at all; you receive a copy of a
+  public post. Fast and exact for reading, but search is not its job —
+  hence the degraded search endpoint.
+- **Nitter** — open-source alternative frontends that scrape X's web
+  interface using the instance operator's identity (guest tokens /
+  accounts). Real search without your account, but X's tightening keeps
+  killing instances; in our measurement all built-ins were down.
+- **Keyless search legs** (Exa/Tavily/You/DDG/Startpage) — these never
+  look at X directly. They query general web search indexes of x.com
+  pages: stale, incomplete, and your query leaks to five third parties.
+  Off by default here.
+- **Session-based reader** (cookie auth) — impersonates the official
+  web client with *your* cookies against X's internal GraphQL API. The
+  only route with your own identity, hence the only one that can see
+  notifications, bookmarks, and followers — and the one where account
+  risk and rate-limit discipline are entirely yours.
+- **xkit** — not a data source at all, but a conductor: it tries a
+  bundle of the routes above (FxEmbed, Nitter, search legs, trends24)
+  in order. Comments and trends work because someone in the bundle
+  covers them. `xu` is the conductor one level up, spanning Grok,
+  RapidAPI, and the session reader as well.
+
+Ordered by identity strength: **you (session) > vendor (RapidAPI) >
+instance operator (Nitter) > nobody (FxEmbed) > someone else's index
+(search legs)**, with Grok on a separate axis (an AI that reads and
+summarizes). Stronger identity means wider reach, but the risk and cost
+move to your side. The design rule of `xu` is therefore: *give each job
+to the weakest identity that can do it, and reserve strong identities
+for the jobs that truly need them.*
+
 ## Routing table
 
 | You want | First route | If it dies |
