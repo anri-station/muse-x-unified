@@ -1,0 +1,348 @@
+#!/usr/bin/env python3
+"""xu — unified X (Twitter) read router.
+
+Every way of reading X has a strength and a weakness. This router takes
+the best of each and falls through to the next route when one dies:
+
+  read      exact post/thread text (optional helper) -> xkit read
+  comments  all replies to a post (xkit, FxEmbed conversation)
+  timeline  account timeline (xkit scrape, no account, no quota)
+  trends    regional trends (xkit / trends24)
+  hot       Chinese-platform hot lists (xkit)
+  user      account profile (xkit)
+  search    Grok x_search -> RapidAPI -> xkit search
+  auth      passthrough to a session-based reader on your own server
+  status    health check of every route
+
+Read-only. No browser is ever used for X.
+
+Configuration (all optional, environment variables):
+  XU_X_THREAD          path to an exact-read helper script (URL as argv[1])
+  RAPIDAPI_KEY         local RapidAPI key for the search route
+  RAPIDAPI_HOST        default twitter-api45.p.rapidapi.com
+  XU_VPS_HOST          ssh target (user@host) holding the RapidAPI key
+                       and/or the session-based reader
+  XU_SSH_KEY           ssh identity file for XU_VPS_HOST
+  XU_REMOTE_ENV_FILE   remote .env with RAPIDAPI_KEY
+                       (default /opt/ticket-tracker/.env)
+  XU_REMOTE_READ_PY    remote session-reader script
+                       (default /root/x_skills/read.py)
+  XU_REMOTE_PYTHON     remote python for the reader
+                       (default /root/x_skills/venv/bin/python)
+  XU_LANG              language for Grok answers (default English)
+  XU_REGION            default trends region slug (default: global)
+"""
+import argparse
+import json
+import os
+import shlex
+import subprocess
+import sys
+import time
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+HOME = Path.home()
+ROOT = Path(__file__).resolve().parent.parent
+XKIT = Path(os.environ.get("XU_XKIT", ROOT / "bin" / "xkit-safe"))
+X_THREAD = os.environ.get("XU_X_THREAD", "")
+
+
+def ssh_cmd():
+    cmd = ["ssh", "-o", "ConnectTimeout=10"]
+    if os.environ.get("XU_SSH_KEY"):
+        cmd += ["-i", os.environ["XU_SSH_KEY"]]
+    cmd.append(os.environ["XU_VPS_HOST"])
+    return cmd
+
+
+def run(cmd, timeout=120, input_text=None, env=None):
+    t0 = time.time()
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True,
+                           timeout=timeout, input=input_text, env=env)
+        return p.returncode, p.stdout, p.stderr, time.time() - t0
+    except subprocess.TimeoutExpired:
+        return 124, "", f"timeout after {timeout}s", time.time() - t0
+    except OSError as exc:
+        return 127, "", str(exc), time.time() - t0
+
+
+def emit(route, rc, out, err, elapsed):
+    if out:
+        print(out, end="" if out.endswith("\n") else "\n")
+    if err.strip():
+        print(err.rstrip(), file=sys.stderr)
+    print(f"[xu] route={route} rc={rc} elapsed={elapsed:.1f}s", file=sys.stderr)
+    return rc
+
+
+def xkit(args, timeout=120):
+    return run([str(XKIT)] + args, timeout=timeout)
+
+
+def cmd_read(a):
+    if X_THREAD and Path(X_THREAD).exists():
+        rc, out, err, el = run([sys.executable, X_THREAD, a.url], timeout=90)
+        if rc == 0 and out.strip():
+            return emit("exact-helper", rc, out, err, el)
+        print(f"[xu] exact helper failed rc={rc}; falling back to xkit",
+              file=sys.stderr)
+    rc, out, err, el = xkit(["read", a.url])
+    return emit("xkit-read(fxembed)", rc, out, err, el)
+
+
+def cmd_passthrough_xkit(name):
+    def handler(a):
+        args = [name]
+        if getattr(a, "target", None):
+            args.append(a.target)
+        if getattr(a, "count", None):
+            args += ["--count", str(a.count)]
+        if getattr(a, "region", None):
+            args += ["--region", a.region]
+        rc, out, err, el = xkit(args)
+        return emit(f"xkit-{name}", rc, out, err, el)
+    return handler
+
+
+GROK_PROMPT = """Use X Search (x_search) only; do not use web search.
+Topic: {query}
+This is read-only: do not post, reply, like, repost, or follow anything.
+Return up to {count} representative recent posts. For each: date, account
+(@handle), one-line summary, and the direct x.com URL.
+If nothing relevant is found, say so honestly; never invent posts.
+Answer in {lang}."""
+
+
+def grok_search(query, count):
+    env = dict(os.environ,
+               PATH=str(HOME / ".grok/bin") + ":" + os.environ.get("PATH", ""))
+    rc, out, err, _ = run(["grok", "models"], timeout=30, env=env)
+    if "You are logged in with grok.com" not in (out + err):
+        return 3, "", "grok not signed in", 0.0
+    prompt = GROK_PROMPT.format(query=query, count=count,
+                                 lang=os.environ.get("XU_LANG", "English"))
+    return run(["grok", "--no-subagents", "--max-turns", "6",
+                "--reasoning-effort", "low", "-p", prompt],
+               timeout=180, env=env)
+
+
+def normalize_rapidapi(data, count):
+    items = []
+    for t in (data.get("timeline") or [])[:count]:
+        tid = str(t.get("tweet_id") or t.get("id") or "")
+        author = t.get("screen_name") or \
+            (t.get("author") or {}).get("screen_name") or ""
+        items.append({
+            "id": tid, "author": author,
+            "created_at": t.get("created_at"),
+            "text": (t.get("text") or "")[:500],
+            "likes": t.get("favorites") or t.get("favorite_count"),
+            "url": f"https://x.com/{author}/status/{tid}"
+                   if tid and author else None,
+        })
+    return {"ok": True, "count": len(items), "items": items}
+
+
+def rapidapi_search_local(query, count):
+    t0 = time.time()
+    key = os.environ["RAPIDAPI_KEY"]
+    host = os.environ.get("RAPIDAPI_HOST", "twitter-api45.p.rapidapi.com")
+    q = urllib.parse.urlencode({"query": query, "search_type": "Latest"})
+    req = urllib.request.Request(
+        f"https://{host}/search.php?{q}",
+        headers={"x-rapidapi-key": key, "x-rapidapi-host": host})
+    try:
+        with urllib.request.urlopen(req, timeout=25) as r:
+            data = json.loads(r.read().decode("utf-8"))
+    except Exception as exc:
+        return 1, "", str(exc), time.time() - t0
+    return 0, json.dumps(normalize_rapidapi(data, count),
+                          ensure_ascii=False), "", time.time() - t0
+
+
+RAPIDAPI_REMOTE = r'''
+import json, re, sys, urllib.request, urllib.parse
+query, count, env_file = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+env = {}
+for line in open(env_file, encoding='utf-8'):
+    m = re.match(r'\s*([A-Z0-9_]+)\s*=\s*"?([^"\n]*)"?\s*$', line)
+    if m:
+        env[m.group(1)] = m.group(2)
+key = env.get('RAPIDAPI_KEY')
+host = env.get('RAPIDAPI_HOST', 'twitter-api45.p.rapidapi.com')
+if not key:
+    print(json.dumps({'ok': False, 'error': 'no RAPIDAPI_KEY in remote env'}))
+    sys.exit(1)
+q = urllib.parse.urlencode({'query': query, 'search_type': 'Latest'})
+req = urllib.request.Request(f'https://{host}/search.php?{q}',
+    headers={'x-rapidapi-key': key, 'x-rapidapi-host': host})
+try:
+    with urllib.request.urlopen(req, timeout=25) as r:
+        data = json.loads(r.read().decode('utf-8'))
+except Exception as exc:
+    print(json.dumps({'ok': False, 'error': str(exc)})); sys.exit(1)
+items = []
+for t in (data.get('timeline') or [])[:count]:
+    tid = str(t.get('tweet_id') or t.get('id') or '')
+    author = t.get('screen_name') or (t.get('author') or {}).get('screen_name') or ''
+    items.append({
+        'id': tid, 'author': author, 'created_at': t.get('created_at'),
+        'text': (t.get('text') or '')[:500],
+        'likes': t.get('favorites') or t.get('favorite_count'),
+        'url': f'https://x.com/{author}/status/{tid}' if tid and author else None,
+    })
+print(json.dumps({'ok': True, 'count': len(items), 'items': items},
+                 ensure_ascii=False))
+'''
+
+
+def rapidapi_search(query, count):
+    if os.environ.get("RAPIDAPI_KEY"):
+        return rapidapi_search_local(query, count)
+    if os.environ.get("XU_VPS_HOST"):
+        env_file = os.environ.get("XU_REMOTE_ENV_FILE",
+                                  "/opt/ticket-tracker/.env")
+        remote = (f"python3 - {shlex.quote(query)} {count} "
+                  f"{shlex.quote(env_file)}")
+        rc, out, err, el = run(ssh_cmd() + [remote], timeout=60,
+                               input_text=RAPIDAPI_REMOTE)
+        if rc == 0 and '"ok": false' in out:
+            rc = 1
+        return rc, out, err, el
+    return 3, "", "no RAPIDAPI_KEY and no XU_VPS_HOST configured", 0.0
+
+
+def cmd_search(a):
+    routes = ["grok", "rapidapi", "xkit"] if a.via == "auto" else [a.via]
+    last = (1, "", "no route tried", 0.0)
+    for route in routes:
+        if route == "grok":
+            rc, out, err, el = grok_search(a.query, a.count)
+        elif route == "rapidapi":
+            rc, out, err, el = rapidapi_search(a.query, a.count)
+        else:
+            rc, out, err, el = xkit(
+                ["search", a.query, "--count", str(a.count)])
+            if "channel=none" in out + err:
+                rc = 1
+        if rc == 0 and out.strip():
+            return emit(f"search:{route}", rc, out, err, el)
+        print(f"[xu] search route {route} failed rc={rc}: "
+              f"{(err or out).strip()[:160]}", file=sys.stderr)
+        last = (rc, out, err, el)
+    return emit("search:all-failed", last[0], last[1], last[2], last[3])
+
+
+def cmd_auth(a):
+    if not os.environ.get("XU_VPS_HOST"):
+        print("auth route needs XU_VPS_HOST (your server running a "
+              "session-based X reader)", file=sys.stderr)
+        return 3
+    python = os.environ.get("XU_REMOTE_PYTHON", "/root/x_skills/venv/bin/python")
+    read_py = os.environ.get("XU_REMOTE_READ_PY", "/root/x_skills/read.py")
+    remote = f"{python} {read_py} " + " ".join(shlex.quote(x) for x in a.args)
+    rc, out, err, el = run(ssh_cmd() + [remote], timeout=180)
+    return emit("session-reader(remote)", rc, out, err, el)
+
+
+def cmd_status(a):
+    checks = []
+    env = dict(os.environ,
+               PATH=str(HOME / ".grok/bin") + ":" + os.environ.get("PATH", ""))
+    rc, out, err, _ = run(["grok", "models"], timeout=30, env=env)
+    checks.append(("grok search",
+                   "logged in" if "You are logged in" in out + err
+                   else "not signed in / unavailable"))
+    checks.append(("exact helper",
+                   "configured" if X_THREAD and Path(X_THREAD).exists()
+                   else "not configured (xkit read is used)"))
+    checks.append(("xkit (bundled)",
+                   "present" if XKIT.exists() else "MISSING"))
+    if os.environ.get("RAPIDAPI_KEY"):
+        checks.append(("rapidapi", "local key configured"))
+    elif os.environ.get("XU_VPS_HOST"):
+        rc, out, err, _ = run(
+            ssh_cmd() + [f"grep -q '^RAPIDAPI_KEY=.' "
+                         f"{shlex.quote(os.environ.get('XU_REMOTE_ENV_FILE', '/opt/ticket-tracker/.env'))} "
+                         f"&& echo key-present; "
+                         f"test -f {shlex.quote(os.environ.get('XU_REMOTE_READ_PY', '/root/x_skills/read.py'))} "
+                         f"&& echo reader-present"],
+            timeout=30)
+        checks.append(("rapidapi (remote)",
+                       "key present" if "key-present" in out
+                       else "missing/unreachable"))
+        checks.append(("session reader (remote)",
+                       "present" if "reader-present" in out
+                       else "missing/unreachable"))
+    else:
+        checks.append(("rapidapi", "not configured"))
+        checks.append(("session reader", "not configured"))
+    for name, state in checks:
+        print(f"{name:26s} {state}")
+    if not a.quick:
+        print("--- xkit channel matrix ---")
+        rc, out, err, el = xkit(["status"], timeout=120)
+        emit("xkit-status", rc, out, err, el)
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        prog="xu", description="Unified X read router")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("read", help="exact read of a known post/thread")
+    p.add_argument("url")
+    p.set_defaults(fn=cmd_read)
+
+    p = sub.add_parser("comments", help="all replies to a post (xkit)")
+    p.add_argument("target")
+    p.add_argument("--count", type=int, default=20)
+    p.set_defaults(fn=cmd_passthrough_xkit("comments"))
+
+    p = sub.add_parser("timeline", help="account timeline (xkit scrape)")
+    p.add_argument("target", help="handle without @")
+    p.add_argument("--count", type=int, default=20)
+    p.set_defaults(fn=cmd_passthrough_xkit("scrape"))
+
+    p = sub.add_parser("trends", help="trends, optionally by region (xkit)")
+    p.add_argument("--region", default=os.environ.get("XU_REGION"))
+    p.add_argument("--count", type=int, default=20)
+    p.set_defaults(fn=cmd_passthrough_xkit("trends"))
+
+    p = sub.add_parser("hot", help="Chinese-platform hot list (xkit)")
+    p.add_argument("target", nargs="?", default="weibo")
+    p.set_defaults(fn=cmd_passthrough_xkit("hot"))
+
+    p = sub.add_parser("user", help="account profile (xkit)")
+    p.add_argument("target")
+    p.set_defaults(fn=cmd_passthrough_xkit("user"))
+
+    p = sub.add_parser("search",
+                       help="keyword search: grok -> rapidapi -> xkit")
+    p.add_argument("query")
+    p.add_argument("--count", type=int, default=10)
+    p.add_argument("--via", choices=["auto", "grok", "rapidapi", "xkit"],
+                   default="auto")
+    p.set_defaults(fn=cmd_search)
+
+    p = sub.add_parser("auth",
+                       help="session-reader passthrough (notifications/"
+                            "bookmarks/followers/...)")
+    p.add_argument("args", nargs=argparse.REMAINDER)
+    p.set_defaults(fn=cmd_auth)
+
+    p = sub.add_parser("status", help="route health check")
+    p.add_argument("--quick", action="store_true",
+                   help="skip the xkit channel matrix")
+    p.set_defaults(fn=cmd_status)
+
+    a = parser.parse_args()
+    return a.fn(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

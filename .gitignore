@@ -1,0 +1,4 @@
+.home-shim/
+__pycache__/
+*.pyc
+.xkit_state.json

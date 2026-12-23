@@ -1,0 +1,38 @@
+#!/usr/bin/env python3
+"""Safe wrapper for the vendored muse-xkit.
+
+Upstream defaults that are dangerous or surprising are pinned OFF unless
+the caller explicitly enables them for one run:
+- keyless search legs (DDG/Startpage/Tavily/You/Exa) that send your query
+  to third parties
+- SearXNG autostart script execution
+- Tor autoprobe, Nitter pool auto-refresh
+- the Grok leg (spends your Grok pool) — hidden via a shim HOME
+"""
+import os
+import sys
+from pathlib import Path
+
+SAFE_DEFAULTS = {
+    "XKIT_DDG": "0",
+    "XKIT_STARTPAGE": "0",
+    "XKIT_TAVILY": "0",
+    "XKIT_YOU": "0",
+    "XKIT_EXA": "0",
+    "XKIT_SEARXNG_AUTOSTART": "0",
+    "XKIT_TOR_AUTOPROBE": "0",
+    "XKIT_NITTER_REFRESH": "0",
+    "XKIT_KEENABLE": "0",
+}
+for key, value in SAFE_DEFAULTS.items():
+    os.environ.setdefault(key, value)
+
+if os.environ.get("XKIT_ALLOW_GROK") != "1":
+    real_home = Path.home()
+    os.environ.setdefault("XKIT_STATE", str(real_home / ".xkit_state.json"))
+    shim = Path(__file__).resolve().parent.parent / ".home-shim"
+    shim.mkdir(exist_ok=True)
+    os.environ["HOME"] = str(shim)
+
+vendor = Path(__file__).resolve().parent.parent / "vendor" / "xkit.py"
+os.execv(sys.executable, [sys.executable, "-I", str(vendor)] + sys.argv[1:])
