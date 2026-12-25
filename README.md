@@ -165,3 +165,24 @@ pinned at commit `72602c6` (v3.0.1), sha256
 `74dd2ae4ef35d02a000ee94e45e23506b60cae1f6eb1265f8dbe23947bd55279`,
 audited before vendoring; its license is in `vendor/LICENSE`.
 Everything else is original to this package.
+
+## セットアップ（Muse完結がデフォルト）
+
+前提は「MuseのVMしかない」一般ユーザー。自分のサーバー（VPS等）は不要。
+
+- 公開経路（精読・検索・トレンド・コメント）は資格情報なしでそのまま使える
+- 認証系（フォロワー一覧、自分の投稿取得、認証検索）だけアカウント追加が要る
+
+### 認証系のアカウント追加
+
+1. 追加したいアカウントで x.com にログインしたブラウザを開く
+2. 開発者ツール（F12 / ⌥⌘I）→ Application → Cookies → https://x.com
+3. `auth_token` と `ct0` の値をコピーする
+4. Museに screen_name と一緒に渡す。VM内に権限0600で保存され、
+   whoamiで本人確認（identityガード）してから使われる
+
+cookieはパスワードと同等の資格情報。チャットに貼ると履歴に残る。
+試用後にX側でログアウトすれば無効化できる。
+書き込み側（muse-x-write）と保管を共有すれば、追加は1回で両方使える。
+
+サーバーを持つ人は、認証系だけ自分のホストに寄せる構成も可能（上級者向け）。
