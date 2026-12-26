@@ -77,7 +77,7 @@ for the jobs that truly need them.*
 
 | You want | First route | If it dies |
 |---|---|---|
-| Exact text of a known post/thread | exact-read helper (optional) | xkit read (FxEmbed) |
+| Exact text of a known post/thread | bundled x_thread (guest GraphQL) | xkit read (FxEmbed) |
 | All replies to a post | xkit comments | session reader |
 | An account's timeline | xkit scrape (no quota) | session reader |
 | Regional trends | xkit trends | session reader |
@@ -118,7 +118,7 @@ skipped, never faked.
 | *(Grok CLI signed in)* | `search` via Grok `x_search` — auto-detected with `grok models` |
 | `RAPIDAPI_KEY` | `search` via RapidAPI directly |
 | `XU_VPS_HOST=user@host` (+ `XU_SSH_KEY`) | RapidAPI via a key that stays on your server (`XU_REMOTE_ENV_FILE`, default `/opt/ticket-tracker/.env`), and the `auth` session-reader passthrough (`XU_REMOTE_READ_PY`, `XU_REMOTE_PYTHON`) |
-| `XU_X_THREAD=/path/to/helper.py` | exact-read helper tried before xkit for `read` |
+| `XU_X_THREAD=/path/to/helper.py` | override the bundled exact-read helper for `read` (`off` disables it) |
 | `XU_LANG=Japanese` | language of Grok answers |
 | `XU_REGION=japan` | default trends region |
 
@@ -157,9 +157,35 @@ does not bundle cookie handling.
 - A real fallback was observed live: the exact-read helper failed on a
   long post and `xu` fell through to xkit and returned the full text.
 
+## Update 2026-12-26: bundled exact-read helper (guest GraphQL)
+
+On 2026-12-19 X closed both unauthenticated surfaces the previous
+exact-read helper used (the syndication tweet-result endpoint now
+returns 403, and the status page is a bare JS shell). The bundled
+`vendor/x_thread.py` is the current
+[nyanshiba/muse-tan](https://github.com/nyanshiba/muse-tan) helper
+(commit `5261995`, MIT, audited before vendoring): it reads public
+posts, whole author threads, replies (including nested ones), quoted
+posts, note tweets and X Articles over X's unauthenticated guest
+GraphQL — a guest token from `api.twitter.com`, then
+`TweetResultByRestId` / `TweetDetail` / `ArticleByTweetId` on
+`x.com`. No account, no cookie, no API key, Python standard library
+only. Reply enumeration is partial by nature, and the digest says so
+explicitly instead of presenting a partial list as complete.
+
+Measured 2026-12-26 through `./bin/xu read` (route `exact-helper`):
+single post 1.7s, 5-post thread with replies 4.0s, an X Article
+(~20 KB, code blocks restored in position) 7.9s, a 5-post thread
+with 6 quoted posts 6.7s. A nonexistent ID fails honestly
+(exact helper rc=3, then the xkit fallback fires).
+
 ## Credits & license
 
-MIT. The bundled `vendor/xkit.py` is
+MIT. The bundled `vendor/x_thread.py` (with `vendor/directnet.py`
+and `vendor/zone.hosts`) is from
+[nyanshiba/muse-tan](https://github.com/nyanshiba/muse-tan) (MIT),
+pinned at commit `5261995`, audited before vendoring; its license is
+in `vendor/LICENSE-x-thread`. The bundled `vendor/xkit.py` is
 [Jonnyhlkw/muse-xkit](https://github.com/Jonnyhlkw/muse-xkit) (MIT),
 pinned at commit `72602c6` (v3.0.1), sha256
 `74dd2ae4ef35d02a000ee94e45e23506b60cae1f6eb1265f8dbe23947bd55279`,

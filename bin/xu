@@ -4,7 +4,7 @@
 Every way of reading X has a strength and a weakness. This router takes
 the best of each and falls through to the next route when one dies:
 
-  read      exact post/thread text (optional helper) -> xkit read
+  read      exact post/thread text (bundled x_thread helper) -> xkit read
   comments  all replies to a post (xkit, FxEmbed conversation)
   timeline  account timeline (xkit scrape, no account, no quota)
   trends    regional trends (xkit / trends24)
@@ -17,7 +17,9 @@ the best of each and falls through to the next route when one dies:
 Read-only. No browser is ever used for X.
 
 Configuration (all optional, environment variables):
-  XU_X_THREAD          path to an exact-read helper script (URL as argv[1])
+  XU_X_THREAD          path to an exact-read helper script (URL as argv[1]);
+                       defaults to the bundled vendor/x_thread.py,
+                       set to "off" to disable the exact-read leg
   RAPIDAPI_KEY         local RapidAPI key for the search route
   RAPIDAPI_HOST        default twitter-api45.p.rapidapi.com
   XU_VPS_HOST          ssh target (user@host) holding the RapidAPI key
@@ -46,7 +48,11 @@ from pathlib import Path
 HOME = Path.home()
 ROOT = Path(__file__).resolve().parent.parent
 XKIT = Path(os.environ.get("XU_XKIT", ROOT / "bin" / "xkit-safe"))
-X_THREAD = os.environ.get("XU_X_THREAD", "")
+_bundled_x_thread = ROOT / "vendor" / "x_thread.py"
+X_THREAD = os.environ.get(
+    "XU_X_THREAD", str(_bundled_x_thread) if _bundled_x_thread.exists() else "")
+if X_THREAD.lower() in ("off", "none", "0"):
+    X_THREAD = ""
 
 
 def ssh_cmd():
